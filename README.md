@@ -86,6 +86,19 @@ The AI is grounded in the application's database data and is designed to avoid i
                 │                             │
                 ▼                             ▼
        ┌─────────────────┐          ┌─────────────────┐
-       │      MySQL      │          │      Groq       │
-       │    Database     │          │   AI / LLM      │
+       │     SQLite      │          │      Groq       │
+       │ Local SQL data  │          │   AI / LLM      │
        └─────────────────┘          └─────────────────┘
+## Database setup and performance
+
+Place the supplied MagicDine MariaDB export at `database/magicdine.sql` for
+local runs. It contains customer contact details, so the dump is excluded from
+Git. The app imports its records into SQLite automatically on first run.
+
+On Render, upload the dump to the backend web service under Environment →
+Secret Files as `magicdine.sql`; the app reads it from `/etc/secrets/magicdine.sql`
+and seeds SQLite on first run. The app no longer needs the hosted MySQL service.
+Set `DATABASE_PATH` to choose the database file location. To keep offer changes
+across restarts, attach a persistent disk and set
+`DATABASE_PATH=/var/data/magicdine.sqlite3`. Without a persistent disk, Render's
+filesystem resets and the database is reseeded from the SQL dump.

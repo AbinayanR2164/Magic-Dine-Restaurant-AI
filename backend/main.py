@@ -3,8 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 from dotenv import load_dotenv
 import os
-import mysql.connector
 import json
+import threading
+import re
+import sqlite3
+from pathlib import Path
 
 
 # ==========================================
@@ -22,20 +25,134 @@ app = FastAPI()
 
 
 # ==========================================
-# MYSQL DATABASE CONNECTION
+# LOCAL SQLITE DATABASE
 # ==========================================
 
-def get_db_connection():
+_db_lock = threading.Lock()
+_db_initialized = False
 
-    return mysql.connector.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        port=int(os.getenv("DB_PORT", "3306")),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", ""),
-        database=os.getenv("DB_NAME", "magicdine"),
-        ssl_verify_cert=os.getenv("DB_SSL_VERIFY_CERT", "false").lower() == "true",
-        ssl_verify_identity=os.getenv("DB_SSL_VERIFY_IDENTITY", "false").lower() == "true"
+
+class SQLiteCursor:
+    def __init__(self, connection, dictionary=False):
+        self._cursor = connection.cursor()
+        self._dictionary = dictionary
+
+    def execute(self, query, params=None):
+        # Keep the existing parameterized API queries while using SQLite markers.
+        query = query.replace("%s", "?")
+        self._cursor.execute(query, params or ())
+        return self
+
+    def _convert(self, row):
+        if row is None or not self._dictionary:
+            return row
+        return dict(row)
+
+    def fetchone(self):
+        return self._convert(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [self._convert(row) for row in self._cursor.fetchall()]
+
+    def close(self):
+        self._cursor.close()
+
+
+class SQLiteConnection:
+    def __init__(self, path):
+        self._connection = sqlite3.connect(path, timeout=10)
+        self._connection.row_factory = sqlite3.Row
+
+    def cursor(self, dictionary=False):
+        return SQLiteCursor(self._connection, dictionary)
+
+    def commit(self):
+        self._connection.commit()
+
+    def close(self):
+        self._connection.close()
+
+
+def _database_path():
+    configured_path = os.getenv("DATABASE_PATH")
+    return Path(configured_path) if configured_path else Path(__file__).resolve().parent / "magicdine.sqlite3"
+
+
+def _initialize_sqlite_database(path):
+    """Create a local SQLite database and seed it from the supplied SQL dump."""
+    configured_dump = os.getenv("MAGICDINE_SQL_PATH")
+    local_dump = Path(__file__).resolve().parent.parent / "database" / "magicdine.sql"
+    render_secret_dump = Path("/etc/secrets/magicdine.sql")
+    dump_path = Path(configured_dump) if configured_dump else (
+        local_dump if local_dump.exists() else render_secret_dump
     )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=10)
+    try:
+        connection.executescript("""
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT, phone TEXT, email TEXT, created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS offers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                offer_name TEXT, discount_percent REAL,
+                start_date TEXT, end_date TEXT, is_active INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_date TEXT NOT NULL, order_time TEXT NOT NULL,
+                customer_id INTEGER NOT NULL, order_amount REAL NOT NULL,
+                order_channel TEXT NOT NULL, order_status TEXT NOT NULL,
+                payment_method TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS restaurants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT, location TEXT, cuisine TEXT, created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER, rating INTEGER,
+                review_text TEXT, review_date TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_orders_order_date_time
+                ON orders(order_date, order_time);
+            CREATE INDEX IF NOT EXISTS idx_orders_customer_date
+                ON orders(customer_id, order_date);
+            CREATE INDEX IF NOT EXISTS idx_offers_start_date
+                ON offers(start_date);
+        """)
+
+        existing_order = connection.execute("SELECT 1 FROM orders LIMIT 1").fetchone()
+        if existing_order is None:
+            if not dump_path.exists():
+                raise FileNotFoundError(
+                    "MagicDine SQL seed file not found. Put database/magicdine.sql "
+                    "in the project or upload it to Render as /etc/secrets/magicdine.sql."
+                )
+            dump = dump_path.read_text(encoding="utf-8")
+            insert_statements = re.findall(
+                r"INSERT\s+INTO\s+`[^`]+`\s*\([^;]+?;",
+                dump,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            for statement in insert_statements:
+                connection.executescript(statement)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def get_db_connection():
+    """Open the local database initialized from database/magicdine.sql."""
+    global _db_initialized
+    path = _database_path()
+    if not _db_initialized:
+        with _db_lock:
+            if not _db_initialized:
+                _initialize_sqlite_database(path)
+                _db_initialized = True
+    return SQLiteConnection(path)
 
 
 # ==========================================
@@ -46,7 +163,8 @@ frontend_url = os.getenv("FRONTEND_URL", "").strip()
 
 allowed_origins = [
     "http://127.0.0.1:5500",
-    "http://localhost:5500"
+    "http://localhost:5500",
+    "https://magic-dine-restaurant-ai-1.onrender.com"
 ]
 
 if frontend_url:
@@ -117,42 +235,36 @@ def get_order_data():
 # CALCULATE METRICS
 # ==========================================
 
-def calculate_metrics():
+def calculate_metrics(orders=None):
+    """Aggregate in SQLite for dashboard requests; reuse loaded rows for AI."""
+    if orders is not None:
+        total_orders = len(orders)
+        total_revenue = sum(float(order["order_amount"]) for order in orders)
+        channel_counts = {}
+        for order in orders:
+            channel = order["order_channel"]
+            channel_counts[channel] = channel_counts.get(channel, 0) + 1
+    else:
+        db = get_db_connection()
+        cursor = db.cursor(dictionary=True)
+        try:
+            cursor.execute("""
+                SELECT order_channel, COUNT(*) AS channel_count,
+                       SUM(order_amount) AS channel_revenue
+                FROM orders
+                GROUP BY order_channel
+            """)
+            rows = cursor.fetchall()
+        finally:
+            cursor.close()
+            db.close()
 
-    orders = get_order_data()
+        channel_counts = {row["order_channel"]: int(row["channel_count"]) for row in rows}
+        total_orders = sum(channel_counts.values())
+        total_revenue = sum(float(row["channel_revenue"] or 0) for row in rows)
 
-    total_orders = len(orders)
-
-    total_revenue = sum(
-        float(order["order_amount"])
-        for order in orders
-    )
-
-    average_order_value = (
-        total_revenue / total_orders
-        if total_orders > 0
-        else 0
-    )
-
-    channel_counts = {}
-
-    for order in orders:
-
-        channel = order["order_channel"]
-
-        channel_counts[channel] = (
-            channel_counts.get(channel, 0) + 1
-        )
-
-    best_channel = (
-        max(
-            channel_counts,
-            key=channel_counts.get
-        )
-        if channel_counts
-        else "No data"
-    )
-
+    average_order_value = total_revenue / total_orders if total_orders else 0
+    best_channel = max(channel_counts, key=channel_counts.get) if channel_counts else "No data"
     return {
         "total_orders": total_orders,
         "total_revenue": total_revenue,
@@ -232,7 +344,7 @@ def ask_ai(question: str):
 
         orders = get_order_data()
 
-        restaurant_metrics = calculate_metrics()
+        restaurant_metrics = calculate_metrics(orders)
         customer_data = get_customer_analytics_data()
         offer_data = get_offer_data()
 
@@ -764,46 +876,27 @@ def create_offer(offer: dict):
 @app.get("/insights")
 def get_insights():
 
-    orders = get_order_data()
-
-    if not orders:
+    metrics = calculate_metrics()
+    if not metrics["total_orders"]:
 
         return {
             "insights": []
         }
 
-    total_orders = len(orders)
+    total_orders = metrics["total_orders"]
+    total_revenue = metrics["total_revenue"]
+    average_order_value = metrics["average_order_value"]
+    channel_counts = metrics["channel_counts"]
+    best_channel = metrics["best_channel"]
 
-    total_revenue = sum(
-        float(order["order_amount"])
-        for order in orders
-    )
-
-    average_order_value = (
-        total_revenue / total_orders
-    )
-
-    channel_counts = {}
-
-    for order in orders:
-
-        channel = order["order_channel"]
-
-        channel_counts[channel] = (
-            channel_counts.get(channel, 0) + 1
-        )
-
-    best_channel = max(
-        channel_counts,
-        key=channel_counts.get
-    )
-
-    highest_order = max(
-        orders,
-        key=lambda order: float(
-            order["order_amount"]
-        )
-    )
+    db = get_db_connection()
+    cursor = db.cursor()
+    try:
+        cursor.execute("SELECT MAX(order_amount) FROM orders")
+        highest_order_amount = float(cursor.fetchone()[0] or 0)
+    finally:
+        cursor.close()
+        db.close()
 
     insights = [
 
@@ -826,7 +919,7 @@ def get_insights():
             "title": "Highest-value order",
             "description":
                 f"Your highest order was "
-                f"₹{float(highest_order['order_amount']):.0f}."
+                f"₹{highest_order_amount:.0f}."
         },
 
         {
@@ -857,9 +950,9 @@ def orders_analytics(days: int = 7):
             SUM(order_amount) AS revenue
         FROM orders
         WHERE order_date >= (
-            SELECT MAX(order_date)
+            SELECT date(MAX(order_date), '-' || %s || ' days')
             FROM orders
-        ) - INTERVAL %s DAY
+        )
         GROUP BY order_date
         ORDER BY order_date
     """, (days,))
@@ -1037,44 +1130,19 @@ def customer_orders(customer_id: int):
 @app.get("/dashboard-insight")
 def dashboard_insight():
 
-    orders = get_order_data()
+    metrics = calculate_metrics()
 
-    if not orders:
+    if not metrics["total_orders"]:
 
         return {
             "title": "No order data",
             "description": "There are no orders available for analysis."
         }
 
-    total_orders = len(orders)
-
-    total_revenue = sum(
-        float(order["order_amount"])
-        for order in orders
-    )
-
-    average_order_value = (
-        total_revenue / total_orders
-        if total_orders > 0
-        else 0
-    )
-
-    channel_counts = {}
-
-    for order in orders:
-
-        channel = order["order_channel"]
-
-        channel_counts[channel] = (
-            channel_counts.get(channel, 0) + 1
-        )
-
-    best_channel = max(
-        channel_counts,
-        key=channel_counts.get
-    )
-
-    best_channel_orders = channel_counts[best_channel]
+    total_orders = metrics["total_orders"]
+    average_order_value = metrics["average_order_value"]
+    best_channel = metrics["best_channel"]
+    best_channel_orders = metrics["channel_counts"][best_channel]
 
     return {
 
@@ -1086,4 +1154,4 @@ def dashboard_insight():
             f"out of {total_orders} orders. "
             f"Your current average order value is "
             f"₹{average_order_value:.0f}."
-    }   
+    }
